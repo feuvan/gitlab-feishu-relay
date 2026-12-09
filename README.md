@@ -1,8 +1,8 @@
 # GitLab Feishu Relay
 
-一个零第三方依赖的单文件 Go Webhook 中转服务，基于 Go 1.27 `encoding/json/v2`，将 GitLab 项目与群组事件转换为清晰的飞书消息卡片。支持 `relay.json` 多路由配置、`SIGHUP` 热加载、飞书签名、可选 Token 校验、重试、按路由隔离去重、健康检查与调试日志。
+一个零第三方依赖的单文件 Go Webhook 中转服务，基于 Go 1.27 `encoding/json/v2`，将 GitLab 项目与群组事件转换为清晰的飞书消息卡片。支持 `relay.json` 多路由配置、`SIGHUP` 热加载、GitLab Signing Token（Standard Webhooks HMAC-SHA256）校验与旧版 `X-Gitlab-Token` 兼容、飞书签名、重试、按路由隔离去重、健康检查与调试日志。
 
-A dependency-free, single-file Go webhook relay built with Go 1.27 `encoding/json/v2` that turns GitLab project and group events into readable Feishu cards. Supports multi-route `relay.json` configuration, `SIGHUP` hot reload, Feishu signing, optional token validation, retries, per-route deduplication, health checks, and debug logs.
+A dependency-free, single-file Go webhook relay built with Go 1.27 `encoding/json/v2` that turns GitLab project and group events into readable Feishu cards. Supports multi-route `relay.json` configuration, `SIGHUP` hot reload, GitLab Standard Webhooks signing token verification (with legacy `X-Gitlab-Token` compatibility), Feishu signing, retries, per-route deduplication, health checks, and debug logs.
 
 社区交流 / Community: [LINUX DO](https://linux.do/t/topic/2686329)
 
@@ -13,7 +13,7 @@ A dependency-free, single-file Go webhook relay built with Go 1.27 `encoding/jso
 - 支持项目与群组 Webhook，包括 Issue、Wiki、Release、Milestone、Token 到期和漏洞事件。
 - 支持多路由分发（`/webhooks/gitlab/{route}` 与默认路由 `/webhooks/gitlab`），单进程服务多个飞书群。
 - 支持 `SIGHUP` 热加载 `relay.json`（校验失败时保留原有配置不中断服务）。
-- 支持飞书 HMAC-SHA256 签名及按路由独立配置的 GitLab Secret Token 校验。
+- 支持飞书 HMAC-SHA256 签名，以及按路由可选配置的 GitLab Signing Token（Standard Webhooks HMAC-SHA256 + ±5 分钟防重放窗口）与旧版 `X-Gitlab-Token` 兼容。
 - 提供有限重试、按路由隔离的事件 UUID 内存去重、请求体限制和优雅退出。
 - 仅使用 Go 标准库（`encoding/json/v2` 与 `http.ServeMux`），全部服务代码位于一个 `main.go` 文件中。
 
@@ -45,12 +45,12 @@ go build -trimpath -o gitlab-feishu-relay main.go
     "default": {
       "feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/xxx",
       "feishu_secret": "replace-with-the-feishu-signing-secret",
-      "gitlab_token": "replace-with-a-random-secret"
+      "gitlab_signing_token": "whsec_replace_with_base64_signing_token"
     },
     "backend": {
       "feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/yyy",
       "feishu_secret": "replace-with-another-signing-secret",
-      "gitlab_token": "replace-with-another-secret",
+      "gitlab_signing_token": "whsec_replace_with_another_signing_token",
       "max_commits": 10,
       "retries": 3
     }
@@ -74,7 +74,8 @@ go build -trimpath -o gitlab-feishu-relay main.go
 | --- | --- | --- | --- |
 | `feishu_webhook` | Yes | — | 飞书自定义机器人的 Webhook 地址（`http://` 或 `https://`）。 |
 | `feishu_secret` | No | `""` | 飞书机器人签名密钥；设置后自动附加时间戳和签名。 |
-| `gitlab_token` | No | `""` | GitLab Secret Token；设置后校验 `X-Gitlab-Token`。 |
+| `gitlab_signing_token` | No | `""` | **推荐**。GitLab Signing Token（`whsec_<base64>`），按 Standard Webhooks 规范校验 `webhook-id`、`webhook-timestamp`（±5 分钟）和 `webhook-signature`（HMAC-SHA256）。 |
+| `gitlab_token` | No | `""` | 兼容旧版 GitLab Secret Token（校验 `X-Gitlab-Token`）。若同时配置了 `gitlab_signing_token` 与 `gitlab_token`，请求含 `webhook-signature` 时按签名校验，否则回退校验 `X-Gitlab-Token`，便于零停机迁移。 |
 | `max_commits` | No | 继承顶层 | 覆盖当前路由的最大提交展示数，范围 0–20。 |
 | `retries` | No | 继承顶层 | 覆盖当前路由的重试次数，范围 0–5。 |
 
@@ -158,7 +159,8 @@ sudo systemctl enable --now gitlab-feishu-relay
 ```text
 URL (默认路由): http(s)://relay.example.com/webhooks/gitlab
 URL (命名路由): http(s)://relay.example.com/webhooks/gitlab/<route>
-Secret token: 与对应路由的 gitlab_token 相同；未使用时留空
+Signing token (推荐): 与对应路由的 gitlab_signing_token 相同；未使用时留空
+Secret token (旧版兼容): 与对应路由的 gitlab_token 相同；未使用时留空
 Custom webhook template: 留空
 ```
 
@@ -215,8 +217,8 @@ go build -trimpath -o gitlab-feishu-relay main.go
 
 ## Security
 
-- 推荐为每个路由同时配置 `gitlab_token` 和 `feishu_secret`。
-- 未配置 `gitlab_token` 时，应通过内网、防火墙、IP 白名单、mTLS 或反向代理保护入口。
+- 推荐为每个路由同时配置 `gitlab_signing_token`（优于旧版明文 `gitlab_token`）和 `feishu_secret`。
+- 未配置任何 GitLab 鉴权令牌时，应通过内网、防火墙、IP 白名单、mTLS 或反向代理保护入口。
 - 将 `relay.json` 权限限制为 `0600`，不要把飞书 Webhook、签名密钥或 GitLab Token 提交到代码仓库。
 - 内存去重按路由隔离，但不跨进程或重启持久化；多实例部署需要外部共享存储才能实现全局去重。
 

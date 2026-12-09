@@ -2,8 +2,9 @@
 // forwards them to Feishu custom bots as event-specific interactive cards.
 // It uses only the Go standard library (Go 1.27+ with encoding/json/v2) and
 // supports JSON configuration (relay.json), multi-route dispatch, SIGHUP
-// hot-reloading, Feishu signature checks, GitLab secret-token validation,
-// retries, and in-memory event deduplication.
+// hot-reloading, Feishu signature checks, GitLab Standard Webhooks signing
+// token verification (with legacy X-Gitlab-Token compatibility), retries, and
+// in-memory event deduplication.
 //
 // Build:
 //
@@ -24,8 +25,9 @@
 //
 // Configure GitLab to POST to /webhooks/gitlab (default route) or
 // /webhooks/gitlab/{route} (named route) and leave the custom webhook template
-// empty. If gitlab_token is set on a route, configure the same GitLab secret
-// token; without it, protect this service at the network or gateway layer.
+// empty. Prefer gitlab_signing_token (Standard Webhooks HMAC-SHA256); legacy
+// gitlab_token (X-Gitlab-Token) remains supported for backward compatibility.
+// Without either token, protect this service at the network or gateway layer.
 package main
 
 import (
@@ -56,12 +58,14 @@ import (
 )
 
 const (
-	maxBodySize       = 2 << 20
-	defaultConfigFile = "relay.json"
-	defaultRouteName  = "default"
-	defaultAddr       = ":8080"
-	defaultMaxCommits = 5
-	defaultRetries    = 2
+	maxBodySize            = 2 << 20
+	defaultConfigFile      = "relay.json"
+	defaultRouteName       = "default"
+	defaultAddr            = ":8080"
+	defaultMaxCommits      = 5
+	defaultRetries         = 2
+	signingTokenPrefix     = "whsec_"
+	webhookTimestampWindow = 5 * time.Minute
 )
 
 type relayDocument struct {
@@ -73,20 +77,22 @@ type relayDocument struct {
 }
 
 type routeFileEntry struct {
-	GitLabToken   string `json:"gitlab_token"`
-	FeishuWebhook string `json:"feishu_webhook"`
-	FeishuSecret  string `json:"feishu_secret"`
-	MaxCommits    *int   `json:"max_commits"`
-	Retries       *int   `json:"retries"`
+	GitLabSigningToken string `json:"gitlab_signing_token"`
+	GitLabToken        string `json:"gitlab_token"`
+	FeishuWebhook      string `json:"feishu_webhook"`
+	FeishuSecret       string `json:"feishu_secret"`
+	MaxCommits         *int   `json:"max_commits"`
+	Retries            *int   `json:"retries"`
 }
 
 type routeConfig struct {
-	name          string
-	gitlabToken   string
-	feishuWebhook string
-	feishuSecret  string
-	maxCommits    int
-	retries       int
+	name             string
+	gitlabSigningKey []byte
+	gitlabToken      string
+	feishuWebhook    string
+	feishuSecret     string
+	maxCommits       int
+	retries          int
 }
 
 type runtimeState struct {
@@ -649,6 +655,8 @@ func selfTestConfigAndRoutes() error {
 		{name: "out of range top-level retries", data: `{"retries":9,"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x"}}}`},
 		{name: "out of range route max_commits", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","max_commits":99}}}`},
 		{name: "out of range route retries", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","retries":9}}}`},
+		{name: "invalid signing token base64", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","gitlab_signing_token":"whsec_not-valid-base64!!!"}}}`},
+		{name: "empty signing token payload", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","gitlab_signing_token":"whsec_"}}}`},
 	}
 	for _, tc := range invalidCases {
 		if _, err := parseConfigJSON([]byte(tc.data)); err == nil {
@@ -775,6 +783,120 @@ func selfTestConfigAndRoutes() error {
 	if len(deliveredURLs) != 2 || deliveredURLs[0] != "https://open.feishu.cn/open-apis/bot/v2/hook/default" || deliveredURLs[1] != "https://open.feishu.cn/open-apis/bot/v2/hook/backend" {
 		return fmt.Errorf("unexpected delivered URLs: %v", deliveredURLs)
 	}
+
+	if err := selfTestSigningToken(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func selfTestSigningToken() error {
+	rawKey := []byte("0123456789abcdef0123456789abcdef")
+	signingToken := signingTokenPrefix + base64.StdEncoding.EncodeToString(rawKey)
+	cfgJSON := fmt.Sprintf(`{
+		"routes": {
+			"signed": {
+				"feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/signed",
+				"gitlab_signing_token": %q
+			},
+			"migrate": {
+				"feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/migrate",
+				"gitlab_signing_token": %q,
+				"gitlab_token": "legacy-token"
+			}
+		}
+	}`, signingToken, signingToken)
+	state, err := parseConfigJSON([]byte(cfgJSON))
+	if err != nil {
+		return fmt.Errorf("parse signing token config: %w", err)
+	}
+
+	var delivered int
+	app := &relay{
+		seen: &deduper{items: make(map[string]time.Time), ttl: time.Hour},
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				delivered++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"msg":"success"}`)),
+				}, nil
+			}),
+		},
+	}
+	app.state.Store(state)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /webhooks/gitlab/{route}", app.handleGitLab)
+
+	body := `{"object_kind":"push","ref":"refs/heads/main","project":{"path_with_namespace":"demo/app","web_url":"https://gitlab.example/demo/app"},"total_commits_count":0}`
+	nowTS := strconv.FormatInt(time.Now().Unix(), 10)
+	oldTS := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
+	sign := func(id, ts, payload string) string {
+		return gitlabWebhookSignature(rawKey, id, ts, []byte(payload))
+	}
+
+	send := func(path, id, ts, sig, legacyToken string) int {
+		req, _ := http.NewRequest(http.MethodPost, "http://relay.local"+path, strings.NewReader(body))
+		req.Header.Set("X-Gitlab-Event", "Push Hook")
+		if id != "" {
+			req.Header.Set("webhook-id", id)
+		}
+		if ts != "" {
+			req.Header.Set("webhook-timestamp", ts)
+		}
+		if sig != "" {
+			req.Header.Set("webhook-signature", sig)
+		}
+		if legacyToken != "" {
+			req.Header.Set("X-Gitlab-Token", legacyToken)
+		}
+		rec := &statusRecorder{header: make(http.Header), code: http.StatusOK}
+		mux.ServeHTTP(rec, req)
+		return rec.code
+	}
+
+	// Missing signature on signing-only route -> 401
+	if code := send("/webhooks/gitlab/signed", "msg-1", nowTS, "", ""); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 when signature missing, got %d", code)
+	}
+	// Expired timestamp -> 401
+	if code := send("/webhooks/gitlab/signed", "msg-1", oldTS, sign("msg-1", oldTS, body), ""); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 for expired timestamp, got %d", code)
+	}
+	// Invalid signature -> 401
+	if code := send("/webhooks/gitlab/signed", "msg-1", nowTS, "v1,invalid", ""); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 for bad signature, got %d", code)
+	}
+	// Valid signature (including multiple space-separated signatures for key rotation) -> 204
+	multiSig := "v1,otherbad " + sign("msg-1", nowTS, body)
+	if code := send("/webhooks/gitlab/signed", "msg-1", nowTS, multiSig, ""); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for valid multi-signature, got %d", code)
+	}
+	// Duplicate webhook-id on same route -> 204 without second delivery
+	if code := send("/webhooks/gitlab/signed", "msg-1", nowTS, multiSig, ""); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for duplicate webhook-id, got %d", code)
+	}
+	// Migration route: valid signature without legacy token -> 204
+	if code := send("/webhooks/gitlab/migrate", "msg-2", nowTS, sign("msg-2", nowTS, body), ""); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for signed request on migrate route, got %d", code)
+	}
+	// Migration route: invalid signature must NOT fall back to legacy token -> 401
+	if code := send("/webhooks/gitlab/migrate", "msg-3", nowTS, "v1,wrong", "legacy-token"); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 for invalid signature even with legacy token, got %d", code)
+	}
+	// Migration route: no signature header falls back to legacy token -> 204
+	if code := send("/webhooks/gitlab/migrate", "msg-4", nowTS, "", "legacy-token"); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for legacy fallback on migrate route, got %d", code)
+	}
+	// Migration route: no signature header and wrong legacy token -> 401
+	if code := send("/webhooks/gitlab/migrate", "msg-5", nowTS, "", "wrong-token"); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 for wrong legacy fallback on migrate route, got %d", code)
+	}
+	if delivered != 3 {
+		return fmt.Errorf("expected 3 deliveries in signing token test, got %d", delivered)
+	}
 	return nil
 }
 
@@ -874,13 +996,22 @@ func parseConfigJSON(data []byte) (*runtimeState, error) {
 		if retries < 0 || retries > 5 {
 			return nil, fmt.Errorf("route %q retries must be between 0 and 5", name)
 		}
+		var signingKey []byte
+		if rawSigningToken := strings.TrimSpace(entry.GitLabSigningToken); rawSigningToken != "" {
+			var err error
+			signingKey, err = decodeSigningToken(rawSigningToken)
+			if err != nil {
+				return nil, fmt.Errorf("route %q gitlab_signing_token: %w", name, err)
+			}
+		}
 		routes[name] = routeConfig{
-			name:          name,
-			gitlabToken:   entry.GitLabToken,
-			feishuWebhook: webhook,
-			feishuSecret:  entry.FeishuSecret,
-			maxCommits:    maxCommits,
-			retries:       retries,
+			name:             name,
+			gitlabSigningKey: signingKey,
+			gitlabToken:      entry.GitLabToken,
+			feishuWebhook:    webhook,
+			feishuSecret:     entry.FeishuSecret,
+			maxCommits:       maxCommits,
+			retries:          retries,
 		}
 	}
 	return &runtimeState{
@@ -932,8 +1063,9 @@ func routeNames(state *runtimeState) []string {
 
 func logRouteWarnings(state *runtimeState) {
 	for _, name := range routeNames(state) {
-		if state.routes[name].gitlabToken == "" {
-			log.Printf("warning: route %q has no gitlab_token; incoming webhook requests are not authenticated", name)
+		route := state.routes[name]
+		if len(route.gitlabSigningKey) == 0 && route.gitlabToken == "" {
+			log.Printf("warning: route %q has neither gitlab_signing_token nor gitlab_token; incoming webhook requests are not authenticated", name)
 		}
 	}
 }
@@ -978,22 +1110,10 @@ func (app *relay) handleGitLab(writer http.ResponseWriter, request *http.Request
 		return
 	}
 
-	if route.gitlabToken != "" && !secureEqual(request.Header.Get("X-Gitlab-Token"), route.gitlabToken) {
+	useSignature, err := precheckGitLabAuth(route, request, time.Now())
+	if err != nil {
 		http.Error(writer, "unauthorized", http.StatusUnauthorized)
 		return
-	}
-
-	eventID := request.Header.Get("X-Gitlab-Event-UUID")
-	if eventID == "" {
-		eventID = request.Header.Get("Idempotency-Key")
-	}
-	dedupeKey := ""
-	if eventID != "" {
-		dedupeKey = route.name + "\x00" + eventID
-		if app.seen.has(dedupeKey) {
-			writer.WriteHeader(http.StatusNoContent)
-			return
-		}
 	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, maxBodySize))
@@ -1001,6 +1121,25 @@ func (app *relay) handleGitLab(writer http.ResponseWriter, request *http.Request
 		app.logBadRequest(state.debug, request, nil, err)
 		http.Error(writer, "invalid request body", http.StatusBadRequest)
 		return
+	}
+
+	if useSignature && !verifyGitLabSignature(route.gitlabSigningKey, request, body) {
+		http.Error(writer, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	eventID := firstNonEmpty(
+		request.Header.Get("X-Gitlab-Event-UUID"),
+		request.Header.Get("webhook-id"),
+		request.Header.Get("Idempotency-Key"),
+	)
+	dedupeKey := ""
+	if eventID != "" {
+		dedupeKey = route.name + "\x00" + eventID
+		if app.seen.has(dedupeKey) {
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 
 	payload, err := decodeEvent(body)
@@ -1525,6 +1664,74 @@ func (cache *deduper) add(key string) {
 	cache.mu.Lock()
 	cache.items[key] = time.Now().Add(cache.ttl)
 	cache.mu.Unlock()
+}
+
+func decodeSigningToken(token string) ([]byte, error) {
+	encoded := strings.TrimPrefix(strings.TrimSpace(token), signingTokenPrefix)
+	if encoded == "" {
+		return nil, errors.New("must contain base64-encoded key bytes")
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(key) == 0 {
+		return nil, errors.New("invalid base64 key")
+	}
+	return key, nil
+}
+
+func precheckGitLabAuth(route routeConfig, request *http.Request, now time.Time) (bool, error) {
+	hasSigningKey := len(route.gitlabSigningKey) > 0
+	hasLegacyToken := route.gitlabToken != ""
+	if !hasSigningKey && !hasLegacyToken {
+		return false, nil
+	}
+
+	sigHeader := strings.TrimSpace(request.Header.Get("webhook-signature"))
+	if hasSigningKey && (sigHeader != "" || !hasLegacyToken) {
+		if sigHeader == "" {
+			return false, errors.New("missing webhook-signature header")
+		}
+		if strings.TrimSpace(request.Header.Get("webhook-id")) == "" {
+			return false, errors.New("missing webhook-id header")
+		}
+		tsRaw := strings.TrimSpace(request.Header.Get("webhook-timestamp"))
+		ts, err := strconv.ParseInt(tsRaw, 10, 64)
+		if err != nil {
+			return false, errors.New("invalid webhook-timestamp header")
+		}
+		skew := now.Sub(time.Unix(ts, 0))
+		if skew < -webhookTimestampWindow || skew > webhookTimestampWindow {
+			return false, errors.New("webhook-timestamp outside allowed window")
+		}
+		return true, nil
+	}
+
+	if !secureEqual(request.Header.Get("X-Gitlab-Token"), route.gitlabToken) {
+		return false, errors.New("invalid X-Gitlab-Token")
+	}
+	return false, nil
+}
+
+func verifyGitLabSignature(key []byte, request *http.Request, body []byte) bool {
+	msgID := strings.TrimSpace(request.Header.Get("webhook-id"))
+	timestamp := strings.TrimSpace(request.Header.Get("webhook-timestamp"))
+	sigHeader := request.Header.Get("webhook-signature")
+	expected := gitlabWebhookSignature(key, msgID, timestamp, body)
+	for candidate := range strings.FieldsSeq(sigHeader) {
+		if secureEqual(expected, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitlabWebhookSignature(key []byte, msgID, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(msgID))
+	mac.Write([]byte{'.'})
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte{'.'})
+	mac.Write(body)
+	return "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func feishuSign(timestamp, secret string) string {
