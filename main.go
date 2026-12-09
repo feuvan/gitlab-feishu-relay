@@ -1,32 +1,30 @@
 // gitlab-feishu-relay receives GitLab project or group webhook events and
-// forwards them to a Feishu custom bot as event-specific interactive cards.
-// It uses only the Go standard library and supports Feishu signature checks,
-// GitLab secret-token validation, retries, and in-memory event deduplication.
+// forwards them to Feishu custom bots as event-specific interactive cards.
+// It uses only the Go standard library (Go 1.27+ with encoding/json/v2) and
+// supports JSON configuration (relay.json), multi-route dispatch, SIGHUP
+// hot-reloading, Feishu signature checks, GitLab secret-token validation,
+// retries, and in-memory event deduplication.
 //
 // Build:
 //
 //	go build -o gitlab-feishu-relay main.go
 //
-// Run:
+// Run (reads relay.json next to the binary by default):
 //
-//	GITLAB_TOKEN='optional-random-secret' \
-//	FEISHU_WEBHOOK='https://open.feishu.cn/open-apis/bot/v2/hook/xxx' \
-//	FEISHU_SECRET='optional-feishu-signing-secret' \
 //	./gitlab-feishu-relay
 //
-// Optional environment variables:
+// Run with an explicit config path (reload routes and debug via SIGHUP):
 //
-//	ADDR=:8080 MAX_COMMITS=5 RETRIES=2 DEBUG=1
+//	./gitlab-feishu-relay -config /etc/gitlab-feishu-relay/relay.json
 //
-// DEBUG=1 logs the request body and internal parsing error when a request is
-// rejected with HTTP 400. Request headers and GitLab tokens are not logged.
+// Validate config / run self-test:
 //
-// Self-test:
+//	./gitlab-feishu-relay -check -config /etc/gitlab-feishu-relay/relay.json
+//	./gitlab-feishu-relay -self-test
 //
-//	SELF_TEST=1 ./gitlab-feishu-relay
-//
-// Configure GitLab to POST to /webhooks/gitlab and leave the custom webhook
-// template empty. If GITLAB_TOKEN is set, configure the same GitLab secret
+// Configure GitLab to POST to /webhooks/gitlab (default route) or
+// /webhooks/gitlab/{route} (named route) and leave the custom webhook template
+// empty. If gitlab_token is set on a route, configure the same GitLab secret
 // token; without it, protect this service at the network or gateway layer.
 package main
 
@@ -37,37 +35,72 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const maxBodySize = 2 << 20
+const (
+	maxBodySize       = 2 << 20
+	defaultConfigFile = "relay.json"
+	defaultRouteName  = "default"
+	defaultAddr       = ":8080"
+	defaultMaxCommits = 5
+	defaultRetries    = 2
+)
 
-type config struct {
-	addr          string
+type relayDocument struct {
+	Addr       string                    `json:"addr"`
+	MaxCommits *int                      `json:"max_commits"`
+	Retries    *int                      `json:"retries"`
+	Debug      bool                      `json:"debug"`
+	Routes     map[string]routeFileEntry `json:"routes"`
+}
+
+type routeFileEntry struct {
+	GitLabToken   string `json:"gitlab_token"`
+	FeishuWebhook string `json:"feishu_webhook"`
+	FeishuSecret  string `json:"feishu_secret"`
+	MaxCommits    *int   `json:"max_commits"`
+	Retries       *int   `json:"retries"`
+}
+
+type routeConfig struct {
+	name          string
 	gitlabToken   string
 	feishuWebhook string
 	feishuSecret  string
 	maxCommits    int
 	retries       int
-	debug         bool
+}
+
+type runtimeState struct {
+	addr   string
+	debug  bool
+	routes map[string]routeConfig
 }
 
 type relay struct {
-	config config
-	client *http.Client
-	seen   *deduper
+	configPath string
+	listenAddr string
+	state      atomic.Pointer[runtimeState]
+	client     *http.Client
+	seen       *deduper
 }
 
 type deduper struct {
@@ -410,7 +443,15 @@ type cardBehavior struct {
 }
 
 func main() {
-	if os.Getenv("SELF_TEST") == "1" {
+	configFlag := flag.String("config", "", "path to relay.json (defaults to relay.json next to the binary)")
+	checkFlag := flag.Bool("check", false, "validate configuration file and exit")
+	selfTestFlag := flag.Bool("self-test", false, "run built-in self-tests and exit")
+	flag.Parse()
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected arguments: %v (use -config to specify the config file)", flag.Args())
+	}
+
+	if *selfTestFlag {
 		if err := selfTest(); err != nil {
 			log.Fatal(err)
 		}
@@ -418,28 +459,37 @@ func main() {
 		return
 	}
 
-	cfg, err := loadConfig()
+	configPath, err := resolveConfigPath(*configFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
+	state, err := loadConfigFile(configPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *checkFlag {
+		log.Printf("config ok (%s): addr=%s routes=%s", configPath, state.addr, strings.Join(routeNames(state), ", "))
+		return
+	}
 
 	app := &relay{
-		config: cfg,
-		client: &http.Client{Timeout: 8 * time.Second},
-		seen:   &deduper{items: make(map[string]time.Time), ttl: 24 * time.Hour},
+		configPath: configPath,
+		listenAddr: state.addr,
+		client:     &http.Client{Timeout: 8 * time.Second},
+		seen:       &deduper{items: make(map[string]time.Time), ttl: 24 * time.Hour},
 	}
-	if cfg.gitlabToken == "" {
-		log.Print("warning: GITLAB_TOKEN is not set; incoming webhook requests are not authenticated")
-	}
+	app.state.Store(state)
+	logRouteWarnings(state)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /webhooks/gitlab", app.handleGitLab)
+	mux.HandleFunc("POST /webhooks/gitlab/{route}", app.handleGitLab)
 
 	server := &http.Server{
-		Addr:              cfg.addr,
+		Addr:              app.listenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -449,6 +499,23 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				if err := app.reloadConfig(); err != nil {
+					log.Printf("reload failed (keeping existing config): %v", err)
+				}
+			}
+		}
+	}()
+
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -458,7 +525,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("listening on %s", cfg.addr)
+	log.Printf("listening on %s using %s with %d route(s): %s", app.listenAddr, app.configPath, len(state.routes), strings.Join(routeNames(state), ", "))
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
@@ -501,9 +568,10 @@ func selfTest() error {
 		{name: "project lifecycle", payload: event{EventName: "project_create", Name: "demo"}},
 		{name: "subgroup lifecycle", payload: event{EventName: "subgroup_create", FullPath: "team/sub"}},
 	}
-	app := &relay{config: config{maxCommits: 5}}
+	app := &relay{}
+	testRoute := routeConfig{name: defaultRouteName, maxCommits: defaultMaxCommits, retries: defaultRetries}
 	for _, test := range tests {
-		message := app.buildCard(test.payload, "Test Hook")
+		message := app.buildCard(testRoute, test.payload, "Test Hook")
 		if message.MsgType != "interactive" || message.Card.Header.Title.Content == "" || len(message.Card.Body.Elements) == 0 || message.Card.Body.Elements[0].Content == "" {
 			return fmt.Errorf("%s rendered an incomplete card", test.name)
 		}
@@ -511,34 +579,406 @@ func selfTest() error {
 		if err != nil || len(body) > 20<<10 {
 			return fmt.Errorf("%s rendered an invalid card: size=%d error=%v", test.name, len(body), err)
 		}
+		if strings.Contains(string(body), `"timestamp"`) || strings.Contains(string(body), `"sign"`) {
+			return fmt.Errorf("%s unexpectedly serialized empty signing fields", test.name)
+		}
+	}
+
+	signed := app.buildCard(routeConfig{name: defaultRouteName, maxCommits: 5, feishuSecret: "secret"}, tests[0].payload, "Push Hook")
+	if signed.Timestamp == "" || signed.Sign == "" {
+		return errors.New("signed card missing timestamp or signature")
+	}
+
+	if err := selfTestConfigAndRoutes(); err != nil {
+		return err
 	}
 	return nil
 }
 
-func loadConfig() (config, error) {
-	cfg := config{
-		addr:          envOr("ADDR", ":8080"),
-		gitlabToken:   os.Getenv("GITLAB_TOKEN"),
-		feishuWebhook: os.Getenv("FEISHU_WEBHOOK"),
-		feishuSecret:  os.Getenv("FEISHU_SECRET"),
-		maxCommits:    envInt("MAX_COMMITS", 5),
-		retries:       envInt("RETRIES", 2),
-		debug:         envBool("DEBUG"),
+func selfTestConfigAndRoutes() error {
+	validJSON := `{
+		"addr": "127.0.0.1:9090",
+		"max_commits": 6,
+		"retries": 3,
+		"debug": false,
+		"routes": {
+			"default": {
+				"feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/default",
+				"feishu_secret": "default-secret",
+				"gitlab_token": "default-token"
+			},
+			"backend": {
+				"feishu_webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/backend",
+				"max_commits": 10,
+				"retries": 4
+			}
+		}
+	}`
+	state, err := parseConfigJSON([]byte(validJSON))
+	if err != nil {
+		return fmt.Errorf("parse valid config JSON: %w", err)
 	}
-	if cfg.feishuWebhook == "" {
-		return config{}, errors.New("FEISHU_WEBHOOK is required")
+	if state.addr != "127.0.0.1:9090" || state.debug || len(state.routes) != 2 {
+		return fmt.Errorf("unexpected parsed state: %+v", state)
 	}
-	if cfg.maxCommits < 0 || cfg.maxCommits > 20 {
-		return config{}, errors.New("MAX_COMMITS must be between 0 and 20")
+	if def := state.routes["default"]; def.maxCommits != 6 || def.retries != 3 || def.gitlabToken != "default-token" {
+		return fmt.Errorf("unexpected default route config: %+v", def)
 	}
-	if cfg.retries < 0 || cfg.retries > 5 {
-		return config{}, errors.New("RETRIES must be between 0 and 5")
+	if be := state.routes["backend"]; be.maxCommits != 10 || be.retries != 4 || be.feishuSecret != "" {
+		return fmt.Errorf("unexpected backend route config: %+v", be)
 	}
-	return cfg, nil
+
+	minimalState, err := parseConfigJSON([]byte(`{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/min"}}}`))
+	if err != nil {
+		return fmt.Errorf("parse minimal config JSON: %w", err)
+	}
+	if minimalState.addr != defaultAddr || minimalState.routes["default"].maxCommits != defaultMaxCommits || minimalState.routes["default"].retries != defaultRetries {
+		return fmt.Errorf("unexpected defaults in minimal config: %+v", minimalState)
+	}
+
+	invalidCases := []struct {
+		name string
+		data string
+	}{
+		{name: "unknown field in route", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","unknown_field":true}}}`},
+		{name: "unknown top-level field", data: `{"route":{}}`},
+		{name: "empty routes", data: `{"routes":{}}`},
+		{name: "invalid route name", data: `{"routes":{"bad/name":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x"}}}`},
+		{name: "invalid webhook url", data: `{"routes":{"default":{"feishu_webhook":"ftp://example.com/hook"}}}`},
+		{name: "out of range top-level max_commits", data: `{"max_commits":99,"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x"}}}`},
+		{name: "out of range top-level retries", data: `{"retries":9,"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x"}}}`},
+		{name: "out of range route max_commits", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","max_commits":99}}}`},
+		{name: "out of range route retries", data: `{"routes":{"default":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/x","retries":9}}}`},
+	}
+	for _, tc := range invalidCases {
+		if _, err := parseConfigJSON([]byte(tc.data)); err == nil {
+			return fmt.Errorf("expected error for invalid config case %q", tc.name)
+		}
+	}
+
+	dir, err := os.MkdirTemp("", "gitlab-feishu-relay-selftest-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	cfgPath := filepath.Join(dir, defaultConfigFile)
+	if err := os.WriteFile(cfgPath, []byte(validJSON), 0o600); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+
+	app := &relay{
+		configPath: cfgPath,
+		listenAddr: state.addr,
+		seen:       &deduper{items: make(map[string]time.Time), ttl: time.Hour},
+	}
+	app.state.Store(state)
+
+	if _, ok := app.lookupRoute("backend"); !ok {
+		return errors.New("expected backend route to exist")
+	}
+	if _, ok := app.lookupRoute("missing"); ok {
+		return errors.New("expected missing route not to exist")
+	}
+
+	updatedJSON := `{"addr":"127.0.0.1:9090","debug":true,"routes":{"frontend":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/frontend","gitlab_token":"fe-token"}}}`
+	if err := os.WriteFile(cfgPath, []byte(updatedJSON), 0o600); err != nil {
+		return fmt.Errorf("update config file: %w", err)
+	}
+	if err := app.reloadConfig(); err != nil {
+		return fmt.Errorf("reload valid config: %w", err)
+	}
+	if !app.state.Load().debug {
+		return errors.New("expected debug=true after reload")
+	}
+	if _, ok := app.lookupRoute("frontend"); !ok {
+		return errors.New("expected frontend route after reload")
+	}
+	if _, ok := app.lookupRoute("backend"); ok {
+		return errors.New("expected old backend route to be removed after reload")
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(`{"routes":{"broken":{"feishu_webhook":"not-a-url"}}}`), 0o600); err != nil {
+		return fmt.Errorf("write invalid config file: %w", err)
+	}
+	if err := app.reloadConfig(); err == nil {
+		return errors.New("expected reload with invalid config file to fail")
+	}
+	if _, ok := app.lookupRoute("frontend"); !ok {
+		return errors.New("expected previous routes to remain active after failed reload")
+	}
+
+	app.seen.add("route-a\x00evt-1")
+	if !app.seen.has("route-a\x00evt-1") || app.seen.has("route-b\x00evt-1") {
+		return errors.New("deduplication keys should be isolated per route")
+	}
+
+	zeroJSON := `{"max_commits":5,"retries":2,"routes":{"quiet":{"feishu_webhook":"https://open.feishu.cn/open-apis/bot/v2/hook/quiet","max_commits":0,"retries":0}}}`
+	zeroState, err := parseConfigJSON([]byte(zeroJSON))
+	if err != nil {
+		return fmt.Errorf("parse zero overrides: %w", err)
+	}
+	if q := zeroState.routes["quiet"]; q.maxCommits != 0 || q.retries != 0 {
+		return fmt.Errorf("expected explicit zero overrides, got %+v", q)
+	}
+
+	var deliveredURLs []string
+	mockApp := &relay{
+		seen: &deduper{items: make(map[string]time.Time), ttl: time.Hour},
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				deliveredURLs = append(deliveredURLs, req.URL.String())
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"msg":"success"}`)),
+				}, nil
+			}),
+		},
+	}
+	mockApp.state.Store(state)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /webhooks/gitlab", mockApp.handleGitLab)
+	mux.HandleFunc("POST /webhooks/gitlab/{route}", mockApp.handleGitLab)
+
+	pushBody := `{"object_kind":"push","ref":"refs/heads/main","project":{"path_with_namespace":"demo/app","web_url":"https://gitlab.example/demo/app"},"total_commits_count":0}`
+	call := func(path, token, eventID string) int {
+		req, _ := http.NewRequest(http.MethodPost, "http://relay.local"+path, strings.NewReader(pushBody))
+		req.Header.Set("X-Gitlab-Event", "Push Hook")
+		if token != "" {
+			req.Header.Set("X-Gitlab-Token", token)
+		}
+		if eventID != "" {
+			req.Header.Set("X-Gitlab-Event-UUID", eventID)
+		}
+		rec := &statusRecorder{header: make(http.Header), code: http.StatusOK}
+		mux.ServeHTTP(rec, req)
+		return rec.code
+	}
+
+	if code := call("/webhooks/gitlab/missing", "", "evt-0"); code != http.StatusNotFound {
+		return fmt.Errorf("expected 404 for unknown route, got %d", code)
+	}
+	if code := call("/webhooks/gitlab", "wrong-token", "evt-1"); code != http.StatusUnauthorized {
+		return fmt.Errorf("expected 401 for wrong token, got %d", code)
+	}
+	if code := call("/webhooks/gitlab", "default-token", "evt-1"); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for default route, got %d", code)
+	}
+	if code := call("/webhooks/gitlab", "default-token", "evt-1"); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for duplicate event, got %d", code)
+	}
+	if code := call("/webhooks/gitlab/backend", "", "evt-1"); code != http.StatusNoContent {
+		return fmt.Errorf("expected 204 for same event on another route, got %d", code)
+	}
+	if len(deliveredURLs) != 2 || deliveredURLs[0] != "https://open.feishu.cn/open-apis/bot/v2/hook/default" || deliveredURLs[1] != "https://open.feishu.cn/open-apis/bot/v2/hook/backend" {
+		return fmt.Errorf("unexpected delivered URLs: %v", deliveredURLs)
+	}
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type statusRecorder struct {
+	header http.Header
+	code   int
+}
+
+func (rec *statusRecorder) Header() http.Header {
+	return rec.header
+}
+
+func (rec *statusRecorder) Write(data []byte) (int, error) {
+	return len(data), nil
+}
+
+func (rec *statusRecorder) WriteHeader(code int) {
+	rec.code = code
+}
+
+func resolveConfigPath(flagPath string) (string, error) {
+	if trimmed := strings.TrimSpace(flagPath); trimmed != "" {
+		return trimmed, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve executable path: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Join(filepath.Dir(exe), defaultConfigFile), nil
+}
+
+func loadConfigFile(path string) (*runtimeState, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	return parseConfigJSON(data)
+}
+
+func parseConfigJSON(data []byte) (*runtimeState, error) {
+	var doc relayDocument
+	if err := json.Unmarshal(data, &doc, json.RejectUnknownMembers(true)); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	addr := strings.TrimSpace(doc.Addr)
+	if addr == "" {
+		addr = defaultAddr
+	}
+	baseMaxCommits := defaultMaxCommits
+	if doc.MaxCommits != nil {
+		baseMaxCommits = *doc.MaxCommits
+	}
+	if baseMaxCommits < 0 || baseMaxCommits > 20 {
+		return nil, errors.New("max_commits must be between 0 and 20")
+	}
+	baseRetries := defaultRetries
+	if doc.Retries != nil {
+		baseRetries = *doc.Retries
+	}
+	if baseRetries < 0 || baseRetries > 5 {
+		return nil, errors.New("retries must be between 0 and 5")
+	}
+	if len(doc.Routes) == 0 {
+		return nil, errors.New("routes must define at least one route")
+	}
+
+	routes := make(map[string]routeConfig, len(doc.Routes))
+	for name, entry := range doc.Routes {
+		if !isValidRouteName(name) {
+			return nil, fmt.Errorf("invalid route name %q: must be 1-64 characters of [A-Za-z0-9._-] and not '.' or '..'", name)
+		}
+		webhook := strings.TrimSpace(entry.FeishuWebhook)
+		if err := validateWebhookURL(webhook); err != nil {
+			return nil, fmt.Errorf("route %q feishu_webhook: %w", name, err)
+		}
+		maxCommits := baseMaxCommits
+		if entry.MaxCommits != nil {
+			maxCommits = *entry.MaxCommits
+		}
+		if maxCommits < 0 || maxCommits > 20 {
+			return nil, fmt.Errorf("route %q max_commits must be between 0 and 20", name)
+		}
+		retries := baseRetries
+		if entry.Retries != nil {
+			retries = *entry.Retries
+		}
+		if retries < 0 || retries > 5 {
+			return nil, fmt.Errorf("route %q retries must be between 0 and 5", name)
+		}
+		routes[name] = routeConfig{
+			name:          name,
+			gitlabToken:   entry.GitLabToken,
+			feishuWebhook: webhook,
+			feishuSecret:  entry.FeishuSecret,
+			maxCommits:    maxCommits,
+			retries:       retries,
+		}
+	}
+	return &runtimeState{
+		addr:   addr,
+		debug:  doc.Debug,
+		routes: routes,
+	}, nil
+}
+
+func isValidRouteName(name string) bool {
+	if name == "" || len(name) > 64 || name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateWebhookURL(raw string) error {
+	if raw == "" {
+		return errors.New("must not be empty")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("must be an http or https URL with a host")
+	}
+	return nil
+}
+
+func routeNames(state *runtimeState) []string {
+	if state == nil {
+		return nil
+	}
+	names := make([]string, 0, len(state.routes))
+	for name := range state.routes {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func logRouteWarnings(state *runtimeState) {
+	for _, name := range routeNames(state) {
+		if state.routes[name].gitlabToken == "" {
+			log.Printf("warning: route %q has no gitlab_token; incoming webhook requests are not authenticated", name)
+		}
+	}
+}
+
+func (app *relay) lookupRoute(name string) (routeConfig, bool) {
+	state := app.state.Load()
+	if state == nil {
+		return routeConfig{}, false
+	}
+	route, ok := state.routes[name]
+	return route, ok
+}
+
+func (app *relay) reloadConfig() error {
+	state, err := loadConfigFile(app.configPath)
+	if err != nil {
+		return err
+	}
+	if app.listenAddr != "" && state.addr != app.listenAddr {
+		log.Printf("warning: addr changed in %s (%s -> %s); restart required to change listen address", app.configPath, app.listenAddr, state.addr)
+	}
+	app.state.Store(state)
+	log.Printf("reloaded %d route(s) from %s (debug=%t): %s", len(state.routes), app.configPath, state.debug, strings.Join(routeNames(state), ", "))
+	logRouteWarnings(state)
+	return nil
 }
 
 func (app *relay) handleGitLab(writer http.ResponseWriter, request *http.Request) {
-	if app.config.gitlabToken != "" && !secureEqual(request.Header.Get("X-Gitlab-Token"), app.config.gitlabToken) {
+	state := app.state.Load()
+	if state == nil {
+		http.Error(writer, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	routeName := request.PathValue("route")
+	if routeName == "" {
+		routeName = defaultRouteName
+	}
+	route, ok := state.routes[routeName]
+	if !ok {
+		http.Error(writer, "route not found", http.StatusNotFound)
+		return
+	}
+
+	if route.gitlabToken != "" && !secureEqual(request.Header.Get("X-Gitlab-Token"), route.gitlabToken) {
 		http.Error(writer, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -547,21 +987,25 @@ func (app *relay) handleGitLab(writer http.ResponseWriter, request *http.Request
 	if eventID == "" {
 		eventID = request.Header.Get("Idempotency-Key")
 	}
-	if eventID != "" && app.seen.has(eventID) {
-		writer.WriteHeader(http.StatusNoContent)
-		return
+	dedupeKey := ""
+	if eventID != "" {
+		dedupeKey = route.name + "\x00" + eventID
+		if app.seen.has(dedupeKey) {
+			writer.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 
 	body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, maxBodySize))
 	if err != nil {
-		app.logBadRequest(request, nil, err)
+		app.logBadRequest(state.debug, request, nil, err)
 		http.Error(writer, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
 	payload, err := decodeEvent(body)
 	if err != nil {
-		app.logBadRequest(request, body, err)
+		app.logBadRequest(state.debug, request, body, err)
 		http.Error(writer, "invalid JSON", http.StatusBadRequest)
 		return
 	}
@@ -569,16 +1013,16 @@ func (app *relay) handleGitLab(writer http.ResponseWriter, request *http.Request
 		payload.ObjectKind = payload.EventName
 	}
 
-	message := app.buildCard(payload, request.Header.Get("X-Gitlab-Event"))
-	if err := app.sendToFeishu(request.Context(), message); err != nil {
-		log.Printf("delivery failed event=%q id=%q: %v", payload.ObjectKind, eventID, err)
+	message := app.buildCard(route, payload, request.Header.Get("X-Gitlab-Event"))
+	if err := app.sendToFeishu(request.Context(), route, message); err != nil {
+		log.Printf("delivery failed route=%q event=%q id=%q: %v", route.name, payload.ObjectKind, eventID, err)
 		http.Error(writer, "delivery failed", http.StatusBadGateway)
 		return
 	}
-	if eventID != "" {
-		app.seen.add(eventID)
+	if dedupeKey != "" {
+		app.seen.add(dedupeKey)
 	}
-	log.Printf("delivered event=%q project=%q id=%q", payload.ObjectKind, projectName(payload.Project), eventID)
+	log.Printf("delivered route=%q event=%q project=%q id=%q", route.name, payload.ObjectKind, projectName(payload.Project), eventID)
 	writer.WriteHeader(http.StatusNoContent)
 }
 
@@ -727,15 +1171,15 @@ func decodeWire(body []byte, name string, destination any) error {
 	return nil
 }
 
-func (app *relay) logBadRequest(request *http.Request, body []byte, err error) {
-	if !app.config.debug {
+func (app *relay) logBadRequest(debug bool, request *http.Request, body []byte, err error) {
+	if !debug {
 		return
 	}
 	log.Printf("debug: rejected request method=%s path=%q content_type=%q body=%q error=%v",
 		request.Method, request.URL.Path, request.Header.Get("Content-Type"), body, err)
 }
 
-func (app *relay) buildCard(payload event, eventHeader string) card {
+func (app *relay) buildCard(route routeConfig, payload event, eventHeader string) card {
 	title := "GitLab 通知"
 	color := "blue"
 	buttonText := "在 GitLab 中查看"
@@ -761,7 +1205,7 @@ func (app *relay) buildCard(payload event, eventHeader string) card {
 		}
 		lines = addField(lines, map[bool]string{true: "标签", false: "分支"}[isTag], branch, true)
 		lines = addField(lines, "提交数", strconv.Itoa(payload.TotalCommitsCount), false)
-		limit := min(len(payload.Commits), app.config.maxCommits)
+		limit := min(len(payload.Commits), route.maxCommits)
 		for index := 0; index < limit; index++ {
 			item := payload.Commits[index]
 			text := firstNonEmpty(item.Title, firstLine(item.Message), "无标题")
@@ -1002,20 +1446,20 @@ func (app *relay) buildCard(payload event, eventHeader string) card {
 			Body: cardBody{Elements: elements},
 		},
 	}
-	if app.config.feishuSecret != "" {
+	if route.feishuSecret != "" {
 		message.Timestamp = strconv.FormatInt(time.Now().Unix(), 10)
-		message.Sign = feishuSign(message.Timestamp, app.config.feishuSecret)
+		message.Sign = feishuSign(message.Timestamp, route.feishuSecret)
 	}
 	return message
 }
 
-func (app *relay) sendToFeishu(ctx context.Context, message card) error {
+func (app *relay) sendToFeishu(ctx context.Context, route routeConfig, message card) error {
 	body, err := json.Marshal(message)
 	if err != nil {
 		return err
 	}
 	var lastErr error
-	for attempt := 0; attempt <= app.config.retries; attempt++ {
+	for attempt := 0; attempt <= route.retries; attempt++ {
 		if attempt > 0 {
 			timer := time.NewTimer(time.Duration(1<<(attempt-1)) * 500 * time.Millisecond)
 			select {
@@ -1026,7 +1470,7 @@ func (app *relay) sendToFeishu(ctx context.Context, message card) error {
 			}
 		}
 
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, app.config.feishuWebhook, bytes.NewReader(body))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, route.feishuWebhook, bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
@@ -1124,8 +1568,6 @@ func resourceID(value any) string {
 		return typed
 	case float64:
 		return strconv.FormatFloat(typed, 'f', -1, 64)
-	case json.Number:
-		return typed.String()
 	default:
 		return fmt.Sprint(typed)
 	}
@@ -1305,32 +1747,4 @@ func formatDuration(seconds float64) string {
 func md(value string) string {
 	replacer := strings.NewReplacer("\\", "\\\\", "`", "\\`", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]")
 	return replacer.Replace(value)
-}
-
-func envOr(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return fallback
-}
-
-func envInt(key string, fallback int) int {
-	value := os.Getenv(key)
-	if value == "" {
-		return fallback
-	}
-	parsed, err := strconv.Atoi(value)
-	if err != nil {
-		log.Fatalf("%s must be an integer", key)
-	}
-	return parsed
-}
-
-func envBool(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
 }

@@ -4,6 +4,7 @@
 
 # Local configuration and logs
 /.env
+/relay.json
 *.log
 
 # Editor and OS files

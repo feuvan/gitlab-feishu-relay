@@ -34,7 +34,7 @@ jobs:
         run: go vet main.go
 
       - name: Run self-test
-        run: SELF_TEST=1 go run main.go
+        run: go run main.go -self-test
 
       - name: Build
         run: go build -trimpath -o gitlab-feishu-relay main.go
